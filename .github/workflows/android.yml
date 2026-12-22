@@ -1,0 +1,121 @@
+name: Build ElectroCalc Debug APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash   # enables -eo pipefail, so "| tee" does not hide failures
+
+env:
+  # Taken from the project files
+  GRADLE_VERSION: "8.7"              # gradle-wrapper.properties (AGP 8.5.2)
+  JAVA_VERSION: "17"                 # required by AGP 8.5
+  ANDROID_PLATFORM: "34"             # compileSdk / targetSdk
+  BUILD_TOOLS_VERSION: "34.0.0"      # AGP 8.5 default
+  NDK_VERSION: "26.1.10909125"       # AGP 8.5 default (project pins none)
+  CMAKE_VERSION: "3.22.1"            # app/build.gradle
+  LOG_DIR: ${{ github.workspace }}/build-logs
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Extract ElectroCalc.zip
+        run: |
+          mkdir -p "$LOG_DIR" work
+          if [ ! -f ElectroCalc.zip ]; then
+            echo "::error::ElectroCalc.zip repository root me nahi mila"
+            ls -la
+            exit 1
+          fi
+          unzip -q ElectroCalc.zip -d work 2>&1 | tee "$LOG_DIR/unzip.log"
+
+          SETTINGS=$(find work -name settings.gradle -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then
+            echo "::error::ZIP ke andar settings.gradle nahi mila"
+            find work -maxdepth 3
+            exit 1
+          fi
+          PROJECT_DIR=$(cd "$(dirname "$SETTINGS")" && pwd)
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project folder: $PROJECT_DIR"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          (yes || true) | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_PLATFORM}" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${NDK_VERSION}" \
+            "cmake;${CMAKE_VERSION}" 2>&1 | tee "$LOG_DIR/sdkmanager.log"
+
+      - name: Build Debug APK
+        run: |
+          gradle -p "$PROJECT_DIR" :app:assembleDebug \
+            --no-daemon --stacktrace --info --warning-mode all \
+            2>&1 | tee "$LOG_DIR/gradle-build.log"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: ElectroCalc-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Show error summary
+        if: failure()
+        run: |
+          LOG="$LOG_DIR/gradle-build.log"
+          if [ -f "$LOG" ]; then
+            echo "===== Compiler / Gradle errors ====="
+            grep -nE -A3 "error:|undefined symbol|CMake Error|What went wrong|^FAILURE" "$LOG" | head -n 150 || true
+            {
+              echo "### Build failed"
+              echo '```'
+              grep -E -A3 "error:|undefined symbol|CMake Error|What went wrong" "$LOG" | head -n 60 || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Gradle shuru hone se pehle failure hua; upar wala failed step dekhein."
+          fi
+
+          # Collect native (CMake/Ninja) logs as well
+          if [ -n "${PROJECT_DIR:-}" ] && [ -d "$PROJECT_DIR/app/.cxx" ]; then
+            (cd "$PROJECT_DIR/app" && find .cxx -type f \( -name '*.log' -o -name '*.txt' -o -name '*.json' \) \
+              -exec cp --parents {} "$LOG_DIR" \;)
+          fi
+
+      - name: Upload error logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ElectroCalc-build-logs
+          path: ${{ env.LOG_DIR }}
+          include-hidden-files: true   # .cxx is a hidden folder
+          if-no-files-found: warn
+          retention-days: 14
